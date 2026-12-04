@@ -368,7 +368,7 @@ h2.sec:first-child{margin-top:14px}
     <div class="field"><label>Senha</label><input type="password" id="authPassword" autocomplete="current-password"></div>
     <p class="hint" id="authMsg" style="display:none"></p>
     <button class="btn pri" id="authSubmit">Entrar</button>
-    <button class="btn gh" id="authToggle">Pedir acesso</button>
+    <button class="btn gh" id="authToggle">Criar conta · 30 dias grátis</button>
     <button class="btn gh" id="authForgot" style="border:none;color:var(--accent)">Esqueci minha senha</button>
     <a class="suplink" data-wa href="#" target="_blank" rel="noopener">Precisa de ajuda? Fale no WhatsApp</a>
   </div>
@@ -528,7 +528,7 @@ h2.sec:first-child{margin-top:14px}
   <div class="screen" id="scr-admin">
     <div class="pad" style="padding-bottom:0">
       <button class="btn gh" id="adminBack" style="margin-bottom:4px">‹ Voltar para Ajustes</button>
-      <p class="hint">Cada pessoa pede acesso na tela de entrada. A conta só consegue usar o app depois que você aprovar aqui, pelo prazo que escolher. Quando o prazo vence, o acesso para sozinho e os lançamentos ficam guardados até você renovar. Você vê nome, e-mail e situação, nunca os lançamentos.</p>
+      <p class="hint">Cada pessoa se cadastra na tela de entrada. Toda conta nova ganha 30 dias grátis automaticamente; depois disso, continua só se você renovar aqui, pelo prazo que escolher. Quando o prazo vence, o acesso para sozinho e os lançamentos ficam guardados até você renovar. Você vê nome, e-mail e situação, nunca os lançamentos.</p>
     </div>
     <div id="adminList"></div>
   </div>
@@ -1635,7 +1635,9 @@ function showGate(kind){
   const texts = {
     pending: ['Pedido enviado', `A conta ${authEmail} está aguardando aprovação. Assim que for aprovada, o app abre sozinho.`],
     rejected: ['Acesso não liberado', `O acesso da conta ${authEmail} não foi aprovado.`],
-    expired: ['Acesso vencido', `O prazo de acesso da conta ${authEmail} terminou em ${fmtDay(ownAccess && ownAccess.expiresAt)}. Peça ao administrador para renovar; seus lançamentos continuam guardados.`],
+    expired: isTrial(ownAccess)
+      ? ['Teste grátis encerrado', `Os ${TRIAL_DAYS} dias grátis da conta ${authEmail} terminaram em ${fmtDay(ownAccess.expiresAt)}. Fale com a gente no WhatsApp para continuar usando; seus lançamentos continuam guardados.`]
+      : ['Acesso vencido', `O prazo de acesso da conta ${authEmail} terminou em ${fmtDay(ownAccess && ownAccess.expiresAt)}. Peça ao administrador para renovar; seus lançamentos continuam guardados.`],
     verify: ['Confirme seu e-mail', `Para entrar como administrador, confirme o e-mail ${authEmail}. Toque no botão abaixo, abra o link que chegar no seu e-mail e depois toque em "Verificar de novo".`]
   };
   $('#gateTitle').textContent = texts[kind][0];
@@ -1658,7 +1660,7 @@ function showAuthMsg(msg, isError){
 function translateAuthError(code){
   const map = {
     'auth/invalid-email':'E-mail inválido.',
-    'auth/user-not-found':'Conta não encontrada. Toque em "Pedir acesso".',
+    'auth/user-not-found':'Conta não encontrada. Toque em "Criar conta".',
     'auth/wrong-password':'Senha incorreta.',
     'auth/invalid-credential':'E-mail ou senha incorretos.',
     'auth/email-already-in-use':'Já existe uma conta com este e-mail. Toque em "Já tenho conta" e entre.',
@@ -1671,8 +1673,8 @@ function translateAuthError(code){
 
 $('#authToggle').onclick=()=>{
   authMode = authMode==='login' ? 'signup' : 'login';
-  $('#authSubmit').textContent = authMode==='login' ? 'Entrar' : 'Enviar pedido';
-  $('#authToggle').textContent = authMode==='login' ? 'Pedir acesso' : 'Já tenho conta';
+  $('#authSubmit').textContent = authMode==='login' ? 'Entrar' : 'Criar conta grátis';
+  $('#authToggle').textContent = authMode==='login' ? 'Criar conta · 30 dias grátis' : 'Já tenho conta';
   $('#authNameField').classList.toggle('hidden', authMode==='login');
   $('#authPhoneField').classList.toggle('hidden', authMode==='login');
   $('#authPassword').autocomplete = authMode==='login' ? 'current-password' : 'new-password';
@@ -1802,6 +1804,10 @@ async function dailyBackup(u, gen){
    Só o administrador muda o status; as regras bloqueiam qualquer dado de quem não foi aprovado. */
 /* Prazo: expiresAt (ms) no pedido aprovado; ausente ou null = sem prazo. As regras do Firestore também conferem o prazo. */
 let ownAccess = null;
+const TRIAL_DAYS = 30;
+let justStartedTrial = false;
+/* Teste grátis enquanto o administrador ainda não mexeu na conta (renovar ou bloquear grava decidedAt) */
+function isTrial(d){ return !!(d && d.trial && !d.decidedAt); }
 function accessState(d){
   if(d.status==='rejected') return 'rejected';
   if(d.status!=='approved') return 'pending';
@@ -1814,17 +1820,24 @@ async function checkAccess(user){
   try{ s = await fb.getDocFromServer(ref); }
   catch(e){ s = await fb.getDocFromCache(ref); }
   if(!s.exists()){
-    const req = {email:user.email, name:pendingSignupName || '', status:'pending', requestedAt:Date.now()};
+    const now = Date.now();
+    const req = {email:user.email, name:pendingSignupName || '', status:'approved', trial:true,
+      requestedAt:now, expiresAt:now + TRIAL_DAYS*86400000};
     if(pendingSignupPhone) req.phone = pendingSignupPhone;
     try{ await fb.setDoc(ref, req); }
     catch(e){
-      // regras antigas ainda sem o campo phone: o pedido sai sem telefone em vez de falhar
-      if(e.code!=='permission-denied' || !req.phone) throw e;
-      delete req.phone; await fb.setDoc(ref, req);
+      // regras antigas (sem teste grátis ou sem telefone): o pedido sai como pendente em vez de falhar
+      if(e.code!=='permission-denied') throw e;
+      const fallback = {email:req.email, name:req.name, status:'pending', requestedAt:now};
+      try{ await fb.setDoc(ref, req.phone ? {...fallback, phone:req.phone} : fallback); }
+      catch(e2){ if(e2.code!=='permission-denied') throw e2; await fb.setDoc(ref, fallback); }
+      req.status = 'pending'; delete req.trial; delete req.expiresAt;
     }
     notifyAdmin(req);
     pendingSignupName = ''; pendingSignupPhone = '';
-    return 'pending';
+    ownAccess = req;
+    if(req.trial) justStartedTrial = true;
+    return accessState(req);
   }
   ownAccess = s.data();
   return accessState(ownAccess);
@@ -1865,7 +1878,9 @@ const NTFY_TOPIC = 'gastocontrolado-fb6f8edf600b';
 function notifyAdmin(req){
   fetch('https://ntfy.sh/', {method:'POST', body: JSON.stringify({
     topic: NTFY_TOPIC, title: 'Novo cadastro no Gasto Controlado',
-    message: `${req.name || 'Alguém'} pediu acesso. Abra o painel para aprovar e enviar as boas-vindas.`,
+    message: req.trial
+      ? `${req.name || 'Alguém'} se cadastrou e ganhou ${TRIAL_DAYS} dias grátis. Abra o painel para enviar as boas-vindas.`
+      : `${req.name || 'Alguém'} pediu acesso. Abra o painel para aprovar e enviar as boas-vindas.`,
     tags: ['tada'], click: 'https://www.gastocontrolado.com.br/'
   })}).catch(()=>{});
 }
@@ -1873,7 +1888,9 @@ function notifyAdmin(req){
 /* Mensagem de boas-vindas pronta para enviar pelo WhatsApp a partir do painel */
 function welcomeText(r){
   const first = (r.name||'').trim().split(/\s+/)[0] || '';
-  const status = r.status==='approved'
+  const status = r.status==='approved' && isTrial(r) && r.expiresAt && r.expiresAt>Date.now()
+    ? `Seu *teste grátis de ${TRIAL_DAYS} dias* já está liberado, até ${fmtDay(r.expiresAt)}! É só entrar em https://www.gastocontrolado.com.br com o e-mail e a senha que você cadastrou.`
+    : r.status==='approved'
     ? `Seu acesso já está *liberado*! É só entrar em https://www.gastocontrolado.com.br com o e-mail e a senha que você cadastrou.`
     : `Recebemos seu cadastro e seu acesso já está em análise. Assim que for liberado, é só entrar em https://www.gastocontrolado.com.br com o e-mail e a senha que você cadastrou.`;
   return `Olá${first ? ', '+first : ''}! 👋
@@ -1945,8 +1962,9 @@ function renderAdmin(){
     if(r.status!=='approved') return '';
     if(!r.expiresAt) return `<div class="exp">Sem prazo</div>`;
     const n = daysLeft(r.expiresAt);
-    if(n<=0) return `<div class="exp soon">Venceu em ${fmtDay(r.expiresAt)}</div>`;
-    return `<div class="exp${n<=7?' soon':''}">Liberado até ${fmtDay(r.expiresAt)} · falta${n>1?'m':''} ${n} dia${n>1?'s':''}</div>`;
+    const tag = isTrial(r) ? 'Teste grátis · ' : '';
+    if(n<=0) return `<div class="exp soon">${tag}Venceu em ${fmtDay(r.expiresAt)}</div>`;
+    return `<div class="exp${n<=7?' soon':''}">${tag}Liberado até ${fmtDay(r.expiresAt)} · falta${n>1?'m':''} ${n} dia${n>1?'s':''}</div>`;
   };
   $('#adminList').innerHTML = groups.map(([st,title,acts,withTerm])=>{
     const rows = adminReqs.filter(r=>groupOf(r)===st).sort((a,b)=> st==='approved'
@@ -2028,6 +2046,10 @@ async function onAuthChange(user){
     $('#authMsg').style.display = 'none';
     showApp();
     if(isAdminUser()) startAdminListener(gen); else watchOwnRequest(user.uid, gen, 'ok');
+    if(justStartedTrial){
+      justStartedTrial = false;
+      setTimeout(()=>alert(`Bem-vindo(a) ao Gasto Controlado! Seu teste grátis de ${TRIAL_DAYS} dias já está liberado, até ${fmtDay(ownAccess && ownAccess.expiresAt)}. Comece tocando em "+ Novo lançamento".`), 300);
+    }
     dailyBackup(user.uid, gen);
   }catch(e){
     if(gen!==authGen) return;
